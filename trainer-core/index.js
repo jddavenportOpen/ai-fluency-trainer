@@ -246,7 +246,7 @@ const BRIEF_PARTS = [
     re: /\b(tests?|tested|testing|verify|verified|verification|prove|proof|check that|smoke|assert|e2e|playwright|repro|how (we|i|you)('ll| will)? know)\b/i },
   { key: "who", label: "who it is for",
     re: /\b(for (my|our|the|a|an|his|her|their) ([\w-]+ )?(users?|customers?|clients?|team|students?|class|cohort|readers?|audience|reviewers?|recruiters?|founders?|managers?|kids|family|wife|husband|boss)|who (uses|will use|it'?s for|is it for)|used by|audience|end users?|persona)\b/i,
-    // "for Sam" / "for Acme": a capitalised name right after "for" (not a day or month)
+    // "for Alex" / "for Acme": a capitalised name right after "for" (not a day or month)
     name: /\bfor (?!(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|January|February|March|April|May|June|July|August|September|October|November|December|Now|Example|Instance|Each|All|Every|This|That|The|It)\b)[A-Z][a-zA-Z]+/ },
   { key: "measure", label: "the number you will measure",
     re: /(\d+(\.\d+)?\s?(%|percent|ms\b|seconds?\b|secs?\b|minutes?\b|mins?\b|hours?\b|days?\b|x\b|users\b|people\b|requests\b|kb\b|mb\b|gb\b)|\$\s?\d|\b(metric|measure|measured|kpi|p50|p95|p99|latency|conversion|rate|score|target of|under \d|below \d|at least \d|by (mon|tues|wednes|thurs|fri|satur|sun)day|by (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d))/i },
