@@ -52,4 +52,29 @@ assert.equal(t.evaluate(withRead, { hook: "Stop" }).filter((x) => x.rule === "re
 const r = t.retro(hist);
 assert.ok(r.focus_dim === "context_setting" && r.lesson_id === "L1");
 
+// --- the daily brief line ---
+assert.ok(t.isBuildAsk("Build a csv export for the invoices page with a download button"), "build ask");
+assert.ok(!t.isBuildAsk("where are we at on this"), "status question is not a build ask");
+assert.ok(!t.isBuildAsk("fix it"), "too short to coach");
+assert.ok(!t.isBuildAsk("<task-notification> build finished with the new export flow done"), "markup is machine");
+assert.ok(!t.isBuildAsk("You are the builder agent. Build the export feature for the invoices page"), "agent bootstrap");
+assert.ok(!t.isBuildAsk("[relay] build the export feature for the invoices page now", { machinePrefixes: ["[relay]"] }), "configured prefix");
+assert.ok(t.isBuildAsk('<pasted_content id="a">notes</pasted_content> build the export from these notes for the page'), "a paste is still his ask");
+
+const full = t.briefCheck("Build the export. Done when a user downloads 500 rows in under 2 seconds; the playwright test proves it; for our finance team.");
+assert.deepEqual(full, { done: true, test: true, who: true, measure: true });
+assert.equal(t.dailyLine(full, [{ has: full }]), null, "nothing missing = no line");
+const bare = t.briefCheck("Build a csv export for the invoices page");
+assert.deepEqual(bare, { done: false, test: false, who: false, measure: false });
+// picks the part he names least this week, and shows his own count
+const week = [
+  { has: { done: true, test: true, who: false, measure: true } },
+  { has: { done: true, test: false, who: false, measure: true } },
+  { has: bare },
+];
+const line = t.dailyLine(bare, week);
+assert.ok(/who it is for/.test(line), line);
+assert.ok(/0 of 3/.test(line), line);
+assert.ok(!/Build a csv/.test(line), "the line never quotes or rewrites the ask");
+
 console.log("trainer-core: all assertions pass ✓");

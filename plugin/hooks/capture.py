@@ -227,6 +227,27 @@ def _runtime_warn_once():
         pass
 
 
+def _prune_state_daily(hours=24):
+    """Once a day, in a detached low-priority process, delete per-session cache
+    files that no session has touched in 30 days (see scripts/prune_state.py).
+    Costs one stat when the stamp is fresh. Fail-open."""
+    try:
+        import time
+        stamp = os.path.join(FLUENCY_DIR, "state", "last_prune.stamp")
+        if os.path.exists(stamp) and (time.time() - os.path.getmtime(stamp)) < hours * 3600:
+            return
+        here = os.path.dirname(os.path.abspath(__file__))
+        script = os.path.normpath(os.path.join(here, "..", "scripts", "prune_state.py"))
+        if not os.path.exists(script):
+            return
+        os.makedirs(os.path.dirname(stamp), exist_ok=True)
+        open(stamp, "w").close()
+        subprocess.Popen([sys.executable, script], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+
+
 def main():
     payload = json.load(sys.stdin)
     hook = payload.get("hook_event_name", "")
@@ -234,6 +255,12 @@ def main():
     transcript = payload.get("transcript_path", "")
 
     kind, resolved_now = detect_kind(sid, transcript)
+    cfg = load_config()
+    # Headless runs (claude -p, SDK, workflow and fleet agents) are never
+    # captured: nothing is scored or synced for them, so recording them only
+    # grew the log (most of its bytes were headless prompt text).
+    if kind == "headless" and not cfg.get("score_all_sessions"):
+        sys.exit(0)
     # If the kind resolved after session_start already shipped (fresh interactive
     # sessions have no transcript records yet at SessionStart), record the
     # resolution so sync can classify the sid.
@@ -242,6 +269,7 @@ def main():
 
     if hook == "SessionStart":
         _runtime_warn_once()
+        _prune_state_daily()
         emit(sid, "session_start", {
             "source": payload.get("source", ""),
             # sha256 (not hash()): stable across processes, so the same project
@@ -254,12 +282,12 @@ def main():
         _maybe_backfill(load_config())
     elif hook == "UserPromptSubmit":
         prompt = payload.get("prompt", "")
-        emit(sid, "prompt", {
-            # raw prompt stays local-only; sync layer ships derived features
-            "text": prompt,
-            "chars": len(prompt),
-            "words": len(prompt.split()),
-        })
+        data = {"chars": len(prompt), "words": len(prompt.split())}
+        if kind == "interactive":
+            # raw prompt stays local-only; sync layer ships derived features.
+            # An unresolved session keeps the counts only, not the words.
+            data["text"] = prompt
+        emit(sid, "prompt", data)
     elif hook == "PostToolUse":
         resp = payload.get("tool_response", {})
         ok = True
@@ -274,7 +302,7 @@ def main():
         emit(sid, "turn_end", {"transcript_path": transcript})
         # Only score interactive human sessions by default — headless/unknown
         # (claude -p, SDK, fleet/workflow agents) must never inflate the score.
-        if kind == "interactive" or load_config().get("score_all_sessions"):
+        if kind == "interactive" or cfg.get("score_all_sessions"):
             scorer = _find_scorer()
             if scorer:
                 subprocess.Popen(
@@ -285,7 +313,6 @@ def main():
             # Auto-sync: fire sync.py in the background, throttled to once per 15 min.
             # Fail-open: any exception or missing config key silently skips sync.
             # The manual `sync.py` path still works and is not removed.
-            cfg = load_config()
             no_consent = cfg.get("no_upload") or cfg.get("sync_disabled")
             if cfg.get("token") and not no_consent and _sync_throttle_ok():
                 sync = _find_sync()

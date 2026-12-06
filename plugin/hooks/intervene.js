@@ -7,9 +7,17 @@
  * (observe) or emits the CLI hook JSON to act (live).
  *
  * Non-negotiable safety (a nag gets uninstalled and trains nobody):
- *   - OBSERVE-ONLY by default: log a would-fire `intervention` event, inject nothing.
- *   - LIVE only when config.coach_mode === "live" (the app / `coach me harder`).
- *   - Interactive human sessions only (reuse capture.py's kind cache; agents/headless never get coached).
+ *   - The forcing-function rules (PreToolUse / Stop) run only when
+ *     config.coach_mode === "live". Otherwise they exit at once: they never read
+ *     the event log on the tool path.
+ *   - The daily line (UserPromptSubmit) runs only when config.daily_line === true,
+ *     and is silenced by `touch ~/.ai-fluency/coach-line.off` (or coach_off).
+ *     At most ONE line in 24 hours across every session, shown only right after a
+ *     build-shaped ask the person typed, naming which of four sentences the ask
+ *     left out and the person's own count for it over 7 days. It reads two small
+ *     files, never the event log, and never calls a model.
+ *   - Interactive human sessions only (capture.py's kind cache, else the
+ *     transcript's entrypoint); agents/headless never get coached.
  *   - Once per session per rule; per-rule + global dismissal honored.
  *   - Fail-open: ANY error exits 0 with no decision. The session is never degraded.
  */
@@ -45,13 +53,77 @@ function emit(sid, event, data) {
   } catch {}
 }
 
-// Interactive-only: reuse the kind capture.py already cached per sid.
-function isInteractive(sid) {
+// Interactive-only: reuse the kind capture.py already cached per sid; on a cache
+// miss (capture.py runs beside this hook, so the first prompt can race it) read
+// the transcript's entrypoint the same way capture.py does. Unknown = not coached.
+function peekKind(transcript) {
+  let fd;
+  try {
+    fd = fs.openSync(transcript, "r");
+    const buf = Buffer.alloc(256 * 1024); // the head only: a resumed transcript can be huge
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    const head = buf.subarray(0, n).toString("utf8").split("\n", 101);
+    for (const line of head) {
+      try {
+        const ep = JSON.parse(line).entrypoint;
+        if (ep) return ep === "cli" ? "interactive" : "headless";
+      } catch {}
+    }
+  } catch {} finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+  }
+  return "unknown";
+}
+function isInteractive(sid, transcript, cfg) {
+  if ((cfg || {}).coach_all_sessions) return true;
+  const env = process.env.CLAUDE_CODE_ENTRYPOINT || "";
+  if (env && env !== "cli") return false;
   const safe = (String(sid).replace(/[^a-zA-Z0-9._-]/g, "_") || "unknown");
   const k = readJson(path.join(STATE, `kind-${safe}.json`));
-  const cfg = readJson(path.join(DIR, "config.json")) || {};
-  if (cfg.coach_all_sessions) return true;
-  return k && k.kind === "interactive";
+  if (k && (k.kind === "interactive" || k.kind === "headless")) return k.kind === "interactive";
+  return transcript ? peekKind(transcript) === "interactive" : false;
+}
+
+/* ---- the daily line: one shared state file, one lock, across every session ---- */
+const LINE_STATE = path.join(DIR, "coach-line.json");
+const LINE_LOCK = path.join(DIR, "coach-line.lock");
+const LINE_OFF = path.join(DIR, "coach-line.off");
+const DAY_MS = 24 * 3600 * 1000;
+const WEEK_MS = 7 * DAY_MS;
+
+// Returns the line to show, or null. Records the ask (four booleans and a time,
+// never the text) whether or not a line is shown, so the 7-day count is real.
+function dailyLine(trainer, prompt, cfg, now = Date.now()) {
+  if (cfg.daily_line !== true || cfg.coach_off || fs.existsSync(LINE_OFF)) return null;
+  const prefixes = Array.isArray(cfg.machine_prompt_prefixes) ? cfg.machine_prompt_prefixes : [];
+  if (!trainer.isBuildAsk(prompt, { machinePrefixes: prefixes })) return null;
+  const has = trainer.briefCheck(prompt);
+  let fd;
+  try { fd = fs.openSync(LINE_LOCK, "wx"); } catch {
+    // Another session holds it. Never wait on the prompt path: break a stale
+    // lock for next time and say nothing now.
+    try { if (now - fs.statSync(LINE_LOCK).mtimeMs > 10000) fs.unlinkSync(LINE_LOCK); } catch {}
+    return null;
+  }
+  try {
+    const st = readJson(LINE_STATE) || {};
+    const asks = (Array.isArray(st.asks) ? st.asks : []).filter((a) => a && now - Date.parse(a.ts) < WEEK_MS);
+    asks.push({ ts: new Date(now).toISOString(), has });
+    const shown = (Array.isArray(st.shown) ? st.shown : []).filter((t) => now - Date.parse(t) < 30 * DAY_MS);
+    const last = shown.length ? Date.parse(shown[shown.length - 1]) : 0;
+    let line = null;
+    if (!(now - last < DAY_MS)) {
+      line = trainer.dailyLine(has, asks);
+      if (line) shown.push(new Date(now).toISOString());
+    }
+    const tmp = `${LINE_STATE}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({ asks, shown }));
+    fs.renameSync(tmp, LINE_STATE);
+    return line;
+  } finally {
+    try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(LINE_LOCK); } catch {}
+  }
 }
 
 // Map a decision from trainer-core onto the current CLI's hook-output schema.
@@ -76,28 +148,30 @@ function main() {
   const sid = p.session_id || "unknown";
   const tool = p.tool_name || "";
 
+  const cfg = readJson(path.join(DIR, "config.json")) || {};
+  const mode = cfg.coach_mode === "live" ? "live" : "observe"; // safe default
+  // Nothing to do on this hook: leave before loading anything.
+  if (hook === "UserPromptSubmit" ? cfg.daily_line !== true : mode !== "live") process.exit(0);
+
   const trainer = engine("trainer-core");
   const core = engine("coach-core");
   if (!trainer || !core) process.exit(0);
-  if (!isInteractive(sid)) process.exit(0);
+  if (!isInteractive(sid, p.transcript_path, cfg)) process.exit(0);
 
-  const cfg = readJson(path.join(DIR, "config.json")) || {};
-  const mode = cfg.coach_mode === "live" ? "live" : "observe"; // safe default
-
-  const events = core.readEvents(path.join(DIR, "events.jsonl")).filter((e) => e.sid === sid);
-
-  // Morning focus-dim reminder: once/day on the first prompt.
+  // The daily line: right after a build-shaped ask, at most once in 24 hours.
   if (hook === "UserPromptSubmit") {
-    const dailyP = path.join(STATE, `daily-${today()}.json`);
-    const daily = readJson(dailyP) || {};
-    const f = trainer.focusDim(events);
-    if (f && !daily.focus_dim) {
-      emit(sid, "focus_dim", { dim: f.dim, lesson_id: f.lesson_id, reason: f.reason, drill_line: f.drill_line, date: today() });
-      daily.focus_dim = f.dim; writeJson(dailyP, daily);
-      if (mode === "live") out(shim(hook, { type: "add_context", reason: `Today's one thing: ${f.title}. ${f.drill_line}` }));
+    const line = dailyLine(trainer, p.prompt || "", cfg);
+    if (line) {
+      emit(sid, "coach_line", { date: today() });
+      out({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext:
+        "[Clawdacademy coach] Show the user this one line, word for word, as the first line of " +
+        "your reply, then carry on with their request as you otherwise would. Do not rewrite " +
+        `their ask, and do not mention this note again: "Coach: ${line}"` } });
     }
     process.exit(0);
   }
+
+  const events = core.readEvents(path.join(DIR, "events.jsonl")).filter((e) => e.sid === sid);
 
   // The 3 forcing-function rules.
   const decisions = trainer.evaluate(events, { hook, tool, toolInput: p.tool_input });
@@ -118,4 +192,5 @@ function main() {
   process.exit(0);
 }
 
-try { main(); } catch { process.exit(0); }
+if (require.main === module) { try { main(); } catch { process.exit(0); } }
+module.exports = { dailyLine, isInteractive };

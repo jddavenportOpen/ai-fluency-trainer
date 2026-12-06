@@ -236,6 +236,75 @@ function evaluate(sessionEvents, ctx = {}) {
   return out;
 }
 
+/* ---------- the daily brief line: one line a day, about the ask just sent ---------- */
+// The four sentences a build ask should carry. Deterministic, no model call, so it
+// runs inside the prompt hook in a few milliseconds and never sees the network.
+const BRIEF_PARTS = [
+  { key: "done", label: "what done looks like",
+    re: /\b(done (when|means|is|=)|definition of done|success (is|means|looks like)|finished when|ships? when|acceptance criteri|good enough (when|means)|the goal is|end state)\b/i },
+  { key: "test", label: "how you will check that it worked",
+    re: /\b(tests?|tested|testing|verify|verified|verification|prove|proof|check that|smoke|assert|e2e|playwright|repro|how (we|i|you)('ll| will)? know)\b/i },
+  { key: "who", label: "who it is for",
+    re: /\b(for (my|our|the|a|an|his|her|their) ([\w-]+ )?(users?|customers?|clients?|team|students?|class|cohort|readers?|audience|reviewers?|recruiters?|founders?|managers?|kids|family|wife|husband|boss)|who (uses|will use|it'?s for|is it for)|used by|audience|end users?|persona)\b/i,
+    // "for Sam" / "for Acme": a capitalised name right after "for" (not a day or month)
+    name: /\bfor (?!(Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|January|February|March|April|May|June|July|August|September|October|November|December|Now|Example|Instance|Each|All|Every|This|That|The|It)\b)[A-Z][a-zA-Z]+/ },
+  { key: "measure", label: "the number you will measure",
+    re: /(\d+(\.\d+)?\s?(%|percent|ms\b|seconds?\b|secs?\b|minutes?\b|mins?\b|hours?\b|days?\b|x\b|users\b|people\b|requests\b|kb\b|mb\b|gb\b)|\$\s?\d|\b(metric|measure|measured|kpi|p50|p95|p99|latency|conversion|rate|score|target of|under \d|below \d|at least \d|by (mon|tues|wednes|thurs|fri|satur|sun)day|by (jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*\s+\d))/i },
+];
+
+const BUILD_RE = /\b(build|implement|add|create|make|fix|ship|write|refactor|set up|setup|wire( up)?|deploy|design|automate|migrate|integrate|rewrite|generate|scaffold|update|change|improve|optimi[sz]e|port|hook up|launch|draft)\b/i;
+// Prompts a harness or another agent types into an interactive session. These are
+// not the person's asks, so they are never coached. Extra openings: config
+// "machine_prompt_prefixes".
+const MACHINE_OPENINGS = /^\s*(<(?!pasted_content)[a-z][\w-]*[ >]|\[system\]|\[machine-injected|\[request interrupted|you are (the |now |an? )?[\w'-]+ (agent|assistant|subagent|builder|reviewer)\b|your task is to\b)/i;
+
+/** Strip pasted-content wrappers and return plain text. */
+function _plain(prompt) {
+  return String(prompt || "").replace(/<\/?pasted_content[^>]*>/g, " ");
+}
+
+/**
+ * Is this prompt a build-shaped ask typed by the person?
+ * Build-shaped = a build verb in its first 20 words and at least 6 words.
+ */
+function isBuildAsk(prompt, { machinePrefixes = [] } = {}) {
+  const raw = String(prompt || "");
+  if (MACHINE_OPENINGS.test(raw)) return false;
+  const lead = raw.trimStart();
+  for (const p of machinePrefixes) if (p && lead.startsWith(p)) return false;
+  const words = _plain(raw).split(/\s+/).filter(Boolean);
+  if (words.length < 6) return false;
+  return BUILD_RE.test(words.slice(0, 20).join(" "));
+}
+
+/** Which of the four sentences the ask carries: {done, test, who, measure} booleans. */
+function briefCheck(prompt) {
+  const text = _plain(prompt);
+  const has = {};
+  for (const p of BRIEF_PARTS) has[p.key] = p.re.test(text) || (p.name ? p.name.test(text) : false);
+  return has;
+}
+
+/**
+ * The one line, or null when there is nothing to say.
+ *  has:    briefCheck() of the ask just sent
+ *  recent: [{ts, has}] build asks of the last 7 days, this one included
+ * Picks the missing part he names least often (his weakest habit this week) and
+ * shows his own count for it. It names the gap; it never fills it.
+ */
+function dailyLine(has, recent) {
+  const missing = BRIEF_PARTS.filter((p) => !has[p.key]);
+  if (!missing.length) return null;
+  const n = Math.max(1, recent.length);
+  let pick = null;
+  for (const p of missing) {
+    const k = recent.filter((r) => r.has && r.has[p.key]).length;
+    if (!pick || k < pick.k) pick = { part: p, k };
+  }
+  return `This ask doesn't say ${pick.part.label}. Your build asks in the last 7 days: ` +
+    `${pick.k} of ${n} said it. Add that sentence yourself before the next one.`;
+}
+
 /* ---------- evening retro: did today's focus dim move? ---------- */
 function retro(events, { focusDimKey } = {}) {
   const turns = core.turnDimsList(events);
@@ -262,6 +331,7 @@ function retro(events, { focusDimKey } = {}) {
 module.exports = {
   CURRICULUM, availableLessons, lessonForDim,
   focusDim, evaluate, retro,
+  BRIEF_PARTS, isBuildAsk, briefCheck, dailyLine,
   READ_TOOLS, MUTATE_TOOLS,
 };
 

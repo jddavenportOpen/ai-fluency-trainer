@@ -191,6 +191,29 @@ def _is_agent_bootstrap(text):
     return bool(_BOOTSTRAP_RE.search(t)) or (len(t) > 1500 and t.lower().startswith("you are"))
 
 
+# Records that open a turn but were not typed by the person. Claude Code stamps
+# newer transcripts with origin.kind on every prompt record ("human" for typed or
+# queued input; "task-notification" when a background task wakes the session).
+# Older transcripts carry no origin, so the CLI's own markup is the fallback.
+# These still START a turn (so the agent work they trigger never leaks into the
+# person's turn), but the turn is marked machine and is never scored.
+_MACHINE_MARKUP = ("<command-name>", "<command-message>", "<local-command",
+                   "<task-notification>", "[Request interrupted")
+
+
+def is_machine_record(rec, extra_prefixes=()):
+    """True when a turn-opening user record was not typed by the person."""
+    if rec.get("isCompactSummary") or rec.get("isVisibleInTranscriptOnly"):
+        return True
+    origin = rec.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") and origin.get("kind") != "human":
+        return True
+    text = _prompt_text(rec).lstrip()
+    if text.startswith(_MACHINE_MARKUP):
+        return True
+    return bool(extra_prefixes) and text.startswith(tuple(extra_prefixes))
+
+
 # ------------------------------------------------------------ turn parsing ----
 def _is_turn_start(rec):
     """A turn starts at a user record: not sidechain/meta, content is a string
@@ -220,11 +243,14 @@ def _prompt_text(rec):
     return ""
 
 
-def parse_transcript(path):
+def parse_transcript(path, machine_prefixes=()):
     """Parse transcript JSONL into a list of turn dicts. Malformed lines skipped.
 
     Turn dict: {index, uuid, prompt, tools:[{name,input,ok}], n_records,
-                complete, sid, next_prompt}
+                complete, sid, next_prompt, bootstrap, machine}
+    `machine_prefixes`: extra prompt openings that a harness types into an
+    interactive session (config "machine_prompt_prefixes"); such turns are
+    marked machine and never scored.
     """
     records = []
     try:
@@ -275,6 +301,7 @@ def parse_transcript(path):
                 "next_prompt": None,
                 "permission_mode": rec.get("permissionMode", ""),
                 "bootstrap": is_bootstrap,
+                "machine": is_machine_record(rec, machine_prefixes),
             }
             turns.append(current)
             continue
@@ -767,8 +794,9 @@ def score_session(turns, only_complete=True, judge=None):
             # turn just doesn't feed rolling state; a dangling FINAL prompt is
             # the same skip and gets scored on the next Stop once records follow.
             continue
-        if turn.get("bootstrap"):
-            # Machine-injected agent bootstrap (not human input): never scored.
+        if turn.get("bootstrap") or turn.get("machine"):
+            # Machine-injected agent bootstrap, task notification, slash-command
+            # echo or compact summary (not human input): never scored.
             # It still rolls state forward so the next (human) turn sees it.
             state["prev_prompt"] = turn["prompt"]
             state["prev_tool_error"] = any(not t["ok"] for t in turn["tools"])
