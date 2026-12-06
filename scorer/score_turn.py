@@ -174,17 +174,29 @@ def session_kind(sid, transcript):
     return "unknown"
 
 
-def score_all_configured():
+def _config():
     try:
         with open(os.path.join(fluency_dir(), "config.json")) as f:
-            return bool(json.load(f).get("score_all_sessions"))
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
     except Exception:
-        return False
+        return {}
+
+
+def score_all_configured():
+    return bool(_config().get("score_all_sessions"))
+
+
+def machine_prefixes():
+    """Prompt openings a harness types into an interactive session (config
+    "machine_prompt_prefixes", a list of strings). Those turns are not scored."""
+    v = _config().get("machine_prompt_prefixes")
+    return tuple(x for x in v if isinstance(x, str) and x) if isinstance(v, list) else ()
 
 
 # ------------------------------------------------------------------ modes ----
 def run_incremental(sid, transcript):
-    turns = engine.parse_transcript(transcript)
+    turns = engine.parse_transcript(transcript, machine_prefixes())
     # Incremental re-scores the whole session on every Stop (rolling state
     # needs the full history) and dedups emitted events by uuid. The judge is
     # the expensive part, so never re-judge a turn that was already scored.
@@ -252,7 +264,7 @@ def run_batch(path, sid_override=None, dry_run=False, use_judge=False):
     if use_judge:
         # --judge overrides the config/env gate for this process only
         os.environ["AI_FLUENCY_JUDGE"] = "1"
-    turns = engine.parse_transcript(path)
+    turns = engine.parse_transcript(path, machine_prefixes())
     sid = sid_override or (turns[0]["sid"] if turns else "batch-unknown")
     results = engine.score_session(turns, judge=active_judge())
     print_table(sid, results)

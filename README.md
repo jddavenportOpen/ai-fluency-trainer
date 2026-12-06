@@ -19,7 +19,7 @@ The capture hook (`plugin/hooks/capture.py`) appends structured events to `~/.ai
 | Event | What is recorded locally |
 |---|---|
 | `session_start` | Session ID, SHA-256 of the working directory path (10 hex chars, not the path itself), session kind |
-| `prompt` | Raw prompt text (word and character count plus full text, **local only, never synced**) |
+| `prompt` | Word and character count, plus the full text for interactive sessions only (**local only, never synced**). Headless sessions (`claude -p`, SDK, workflow and fleet agents) are not captured at all |
 | `tool_use` | Tool name, success/failure, list of input key names (not values) |
 | `tool_failure` | Tool name, error type (first 80 chars) |
 | `turn_end` | Session ID, transcript path (local path, never synced) |
@@ -54,7 +54,23 @@ The strip is enforced client-side in `plugin/scripts/sync.py` (`STRIP_KEYS = {"t
 - **Disable upload entirely:** add `"no_upload": true` to `~/.ai-fluency/config.json`, or just omit the `"token"` field
 - **Read the full path in code:** `plugin/hooks/capture.py` (what is captured locally), `plugin/scripts/sync.py` (what is sent)
 
-The whole pipeline is MIT-licensed, so you can read every line that touches your data. Live coaching is off by default. Until you turn it on, the coaching hook only records what it would have said.
+Sync uploads in batches of 500 and moves its place after each accepted batch, so a backlog drains instead of failing forever. It skips a run while the events file is being rotated, and never saves its place into a file that was rotated under it.
+
+The whole pipeline is MIT-licensed, so you can read every line that touches your data. Live coaching is off by default. Until you turn it on, the forcing-function rules do nothing.
+
+### The daily line (opt-in)
+
+One line a day, about the ask you just sent, inside the session you are already working in.
+
+- **When:** only right after you type a build-shaped ask (a build verb in the first 20 words, at least 6 words) in an interactive session. Never on a clock, never for a headless run, a subagent or a prompt another program typed. At most **one line in 24 hours across every session** (one shared file, `~/.ai-fluency/coach-line.json`). No ask, no line.
+- **What:** which of four sentences the ask left out (what done looks like, how you will check that it worked, who it is for, the number you will measure), and your own count for that one over the last 7 days. For example: *"This ask doesn't say how you will check that it worked. Your build asks in the last 7 days: 0 of 25 said it. Add that sentence yourself before the next one."* It never rewrites your ask and never writes the missing sentence for you.
+- **Cost:** a regex over the prompt and two small files. It never reads the event log, never calls a model and never touches the network. Any error adds nothing.
+- **What it keeps:** four true/false flags and a time per build ask, for 7 days. Never the words.
+- **Turn it on:** add `"daily_line": true` to `~/.ai-fluency/config.json`.
+- **Turn it off (one command):** `touch ~/.ai-fluency/coach-line.off` (delete the file to turn it back on).
+- **Programs that type into your sessions:** list their prompt openings in `"machine_prompt_prefixes": ["[relay]", ...]` and those prompts are neither coached nor scored.
+
+Only the turns you typed are scored. Task notifications, slash-command echoes, compact summaries and configured machine prompts start a turn that is never scored, so the work they trigger never lands on your record.
 
 ## Install (one line)
 

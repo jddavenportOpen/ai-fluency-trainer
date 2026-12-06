@@ -100,6 +100,43 @@ def build_kind_map(events_path):
     return kinds
 
 
+CHUNK = 500  # the ingest route refuses a batch over 1000 events (413)
+ROTATE_LOCK = os.path.join(FLUENCY_DIR, ".rotate.lock")
+
+
+def _inode(path):
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return None
+
+
+def save_cursor(examined, inode):
+    """Record sync's place, unless the events file was rotated (renamed aside and
+    rewritten) since this run opened it: a line count from the old file would land
+    in the new file's numbering and skip events. The rotation maps the cursor it
+    found; leaving it alone is what keeps that mapping right. Returns True if saved."""
+    if inode is None or _inode(EVENTS) != inode or os.path.exists(ROTATE_LOCK):
+        return False
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"examined": examined}, f)
+    os.replace(tmp, STATE)
+    return True
+
+
+def post(cfg, events):
+    req = urllib.request.Request(
+        cfg["url"].rstrip("/") + "/api/ingest",
+        data=json.dumps({"events": events}).encode(),
+        headers={"Content-Type": "application/json",
+                 "Authorization": f"Bearer {cfg['token']}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
 def main():
     dry = "--dry-run" in sys.argv
     full = "--full" in sys.argv
@@ -108,6 +145,9 @@ def main():
     if not cfg or not cfg.get("token"):
         print(f"sync: no config at {CONFIG} — create it with url/token/handle", file=sys.stderr)
         return 1
+    if os.path.exists(ROTATE_LOCK):
+        print("sync: the events file is being rotated — skipping this run")
+        return 0
 
     # Only interactive human sessions sync by default — headless/unknown sids
     # (claude -p, SDK runs, fleet/workflow agents) never inflate the dashboard.
@@ -115,9 +155,10 @@ def main():
     kinds = {} if sync_all else build_kind_map(EVENTS)
 
     seen = 0 if full else load_json(STATE, {}).get("examined", 0)
-    batch, examined, skipped = [], 0, 0
+    batch, examined, skipped = [], 0, 0   # batch: (line number after this event, event)
     try:
         with open(EVENTS) as f:
+            inode = os.fstat(f.fileno()).st_ino
             for i, line in enumerate(f):
                 examined = i + 1
                 if i < seen:
@@ -131,45 +172,50 @@ def main():
                 if not sync_all and kinds.get(ev.get("sid")) != "interactive":
                     skipped += 1
                     continue
-                batch.append(sanitize(ev, sync_tips=bool(cfg.get("sync_tips"))))
+                batch.append((i + 1, sanitize(ev, sync_tips=bool(cfg.get("sync_tips")))))
     except FileNotFoundError:
         print("sync: no events file yet — nothing to do")
         return 0
 
     if not batch:
+        if not dry and examined > seen:
+            save_cursor(examined, inode)
         print(f"sync: up to date ({examined} events examined, 0 new syncable, "
               f"{skipped} non-interactive skipped)")
         return 0
 
     if dry:
-        sids = sorted({e['sid'] for e in batch})
-        print(f"sync (dry-run): would upload {len(batch)} events from "
+        sids = sorted({e['sid'] for _, e in batch})
+        chunks = (len(batch) + CHUNK - 1) // CHUNK
+        print(f"sync (dry-run): would upload {len(batch)} events in {chunks} batch(es) from "
               f"{len(sids)} interactive session(s) to {cfg['url']}/api/ingest "
               f"({skipped} events from non-interactive/unknown sids skipped)")
         print("sids:", json.dumps(sids))
-        print(json.dumps(batch[:3], indent=1))
+        print(json.dumps([e for _, e in batch[:3]], indent=1))
         return 0
 
-    req = urllib.request.Request(
-        cfg["url"].rstrip("/") + "/api/ingest",
-        data=json.dumps({"events": batch}).encode(),
-        headers={"Content-Type": "application/json",
-                 "Authorization": f"Bearer {cfg['token']}"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            body = json.load(r)
-    except urllib.error.HTTPError as e:
-        print(f"sync: server rejected ({e.code}): {e.read()[:200]}", file=sys.stderr)
-        return 1
-    except Exception as e:
-        print(f"sync: upload failed: {e}", file=sys.stderr)
-        return 1
-
-    with open(STATE, "w") as f:
-        json.dump({"examined": examined}, f)
-    print(f"sync: uploaded {len(batch)} events (server stored {body.get('stored')}, "
+    # Upload in chunks and move the cursor after each one, so a backlog larger
+    # than the server's batch cap drains instead of failing the same way forever.
+    sent = stored = 0
+    for k in range(0, len(batch), CHUNK):
+        part = batch[k:k + CHUNK]
+        try:
+            body = post(cfg, [e for _, e in part])
+        except urllib.error.HTTPError as e:
+            print(f"sync: server rejected ({e.code}) after {sent} events: {e.read()[:200]}",
+                  file=sys.stderr)
+            return 1
+        except Exception as e:
+            print(f"sync: upload failed after {sent} events: {e}", file=sys.stderr)
+            return 1
+        sent += len(part)
+        stored += int(body.get("stored") or 0)
+        last = k + CHUNK >= len(batch)
+        if not save_cursor(examined if last else part[-1][0], inode):
+            print(f"sync: uploaded {sent} events, then the events file was rotated: "
+                  "cursor left to the rotation", file=sys.stderr)
+            return 0
+    print(f"sync: uploaded {sent} events (server stored {stored}, "
           f"{skipped} non-interactive skipped) — {cfg['url']}/dashboard")
     return 0
 
