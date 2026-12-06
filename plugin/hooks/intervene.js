@@ -32,7 +32,7 @@ function readJson(p) { try { return JSON.parse(fs.readFileSync(p, "utf8")); } ca
 function writeJson(p, o) { try { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(o)); } catch {} }
 function today() { return new Date().toISOString().slice(0, 10); }
 function nowIso() { return new Date().toISOString(); }
-function out(obj) { try { process.stdout.write(JSON.stringify(obj)); } catch {} }
+function out(obj) { try { fs.writeSync(1, JSON.stringify(obj)); } catch {} } // sync: exit() follows at once
 
 // Resolve the shared engines in dev checkout OR bundled beside the plugin.
 function engine(name) {
